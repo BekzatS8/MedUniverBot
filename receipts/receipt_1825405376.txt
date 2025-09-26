@@ -1,0 +1,4 @@
+chat_id: 1825405376
+lang: ru
+confirmed: yes
+timestamp_utc: 2025-09-24T16:57:20.602143
