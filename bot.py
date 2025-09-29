@@ -106,6 +106,7 @@ def load_locale_file(lang_dir: Path):
 for lang in ("ru", "kz"):
     TEXTS[lang] = load_locale_file(LOCALES_DIR / lang)
 
+
 def get_text(lang: str, key: str) -> str:
     # prefer exact lang, fallback to ru
     return TEXTS.get(lang, {}).get(key) or TEXTS.get("ru", {}).get(key) or ""
@@ -299,15 +300,8 @@ def callback_handler(update: Update, context: CallbackContext):
         ts = datetime.utcnow().isoformat()
         cursor.execute("UPDATE users SET confirmed_docs=1, timestamp_confirm=? WHERE chat_id=?", (ts, chat_id))
         conn.commit()
-        receipt_path = RECEIPTS_DIR / f"receipt_{chat_id}.txt"
-        with open(receipt_path, "w", encoding="utf-8") as rf:
-            rf.write(f"chat_id: {chat_id}\nlang: {lang}\nconfirmed: yes\ntimestamp_utc: {ts}\n")
+        # Receipt creation and sending removed per request — only store confirmation in DB
         context.bot.send_message(chat_id=chat_id, text=get_text(lang, "confirmed") or "Спасибо — отметка сохранена.")
-        try:
-            with open(receipt_path, "rb") as rf:
-                context.bot.send_document(chat_id=chat_id, document=rf)
-        except Exception:
-            logger.exception("Failed to send receipt %s", receipt_path)
         context.bot.send_message(chat_id=chat_id, text=get_text(lang, "main_menu") or "", reply_markup=main_reply_kb(lang, chat_id))
         return
 
@@ -442,14 +436,16 @@ def text_handler(update: Update, context: CallbackContext):
             context.bot.send_message(chat_id=chat_id, text=get_text(lang, "main_menu") or "", reply_markup=main_reply_kb(lang, chat_id))
             return
 
-        for msg in messages:
+        # Объединяем все части в одно аккуратное HTML-сообщение с жирными заголовками
+        full_msg = "\n\n".join(messages)
+
+        try:
+            context.bot.send_message(chat_id=chat_id, text=full_msg, parse_mode="HTML", disable_web_page_preview=True)
+        except Exception:
             try:
-                context.bot.send_message(chat_id=chat_id, text=msg, parse_mode="HTML", disable_web_page_preview=True)
+                context.bot.send_message(chat_id=chat_id, text=html.unescape(full_msg))
             except Exception:
-                try:
-                    context.bot.send_message(chat_id=chat_id, text=html.unescape(msg))
-                except Exception:
-                    logger.exception("Failed to send notify message block.")
+                logger.exception("Failed to send combined notify message.")
         context.bot.send_message(chat_id=chat_id, text=get_text(lang, "main_menu") or "", reply_markup=main_reply_kb(lang, chat_id))
         return
 
