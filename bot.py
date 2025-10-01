@@ -71,7 +71,7 @@ CREATE TABLE IF NOT EXISTS users (
 """)
 conn.commit()
 
-# ensure columns for file flow (add if missing)
+# ensure columns for file flow and intro confirmation (add if missing)
 def ensure_columns():
     cursor.execute("PRAGMA table_info(users)")
     cols = [r[1] for r in cursor.fetchall()]
@@ -79,6 +79,10 @@ def ensure_columns():
         cursor.execute("ALTER TABLE users ADD COLUMN file_index INTEGER DEFAULT -1")
     if "file_lang" not in cols:
         cursor.execute("ALTER TABLE users ADD COLUMN file_lang TEXT DEFAULT 'ru'")
+    if "intro_confirmed" not in cols:
+        cursor.execute("ALTER TABLE users ADD COLUMN intro_confirmed INTEGER DEFAULT 0")
+    if "timestamp_intro" not in cols:
+        cursor.execute("ALTER TABLE users ADD COLUMN timestamp_intro TEXT")
     conn.commit()
 
 ensure_columns()
@@ -106,7 +110,6 @@ def load_locale_file(lang_dir: Path):
 for lang in ("ru", "kz"):
     TEXTS[lang] = load_locale_file(LOCALES_DIR / lang)
 
-
 def get_text(lang: str, key: str) -> str:
     # prefer exact lang, fallback to ru
     return TEXTS.get(lang, {}).get(key) or TEXTS.get("ru", {}).get(key) or ""
@@ -131,10 +134,16 @@ def get_sorted_files_for_lang(lang: str):
         return []
     allowed = {".pdf", ".docx", ".doc", ".txt"}
     files = [p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in allowed]
+
+    # фильтр: исключаем 06_documents.* из списка
+    files = [p for p in files if safe_key_from_filename(p.name) != "06_documents"]
+
     def sort_key(p: Path):
         num = _leading_number_from_name(p.name)
         return (num if num is not None else 9999, p.name.lower())
+
     return sorted(files, key=sort_key)
+
 
 def get_file_description(lang: str, index: int, filename: str) -> str:
     stem_key = f"{safe_key_from_filename(filename)}_desc"
@@ -150,6 +159,27 @@ def get_file_description(lang: str, index: int, filename: str) -> str:
         return v
     return ""
 
+# find intro document by strict safe-key "06_documents"
+def find_intro_doc(lang: str):
+    target_key = "06_documents"
+    # search docs/lang
+    lang_folder = DOCS_DIR / lang
+    candidates = []
+    allowed = {".pdf", ".docx", ".doc", ".txt"}
+    if lang_folder.exists():
+        for p in lang_folder.iterdir():
+            if p.is_file() and p.suffix.lower() in allowed:
+                if safe_key_from_filename(p.name) == target_key:
+                    candidates.append(p)
+    # also search root and media
+    for folder in (BASE_DIR, MEDIA_DIR):
+        if folder.exists():
+            for p in folder.iterdir():
+                if p.is_file() and p.suffix.lower() in allowed:
+                    if safe_key_from_filename(p.name) == target_key:
+                        candidates.append(p)
+    return candidates[0] if candidates else None
+
 # === Keyboards ===
 def lang_keyboard():
     return InlineKeyboardMarkup([
@@ -162,13 +192,20 @@ def main_reply_kb(lang: str, chat_id: int):
     row = cursor.fetchone()
     confirmed = bool(row and row[0] == 1)
     t = "ru" if lang == "ru" else "kz"
+
+    # labels (use locales where available)
+    about = get_text(t, "about_title") or ("О компании" if t=="ru" else "Компания туралы")
+    docs = get_text(t, "docs_title") or ("Документы" if t=="ru" else "Құжаттар")
+    where = get_text(t, "where_title") or ("Куда сдавать" if t=="ru" else "Қайда тапсыру")
+    files = get_text(t, "files_title") or ("Файлы" if t=="ru" else "Файлдар")
     notify_label = get_text(t, "notify_title") or ("Уведомления" if t == "ru" else "Хабарлау")
+    docs6_label = get_text(t, "docs6_title") or ("Докс 6" if t=="ru" else "Докс 6")
+
+    # 2 columns x 3 rows: [[a, b], [c, d], [e, f]]
     kb = [
-        [KeyboardButton(get_text(t, "about_title") or ("О компании" if t=="ru" else "Компания туралы")),
-         KeyboardButton(get_text(t, "docs_title") or ("Документы" if t=="ru" else "Құжаттар"))],
-        [KeyboardButton(get_text(t, "where_title") or ("Куда сдавать" if t=="ru" else "Қайда тапсыру")),
-         KeyboardButton(get_text(t, "files_title") or ("Файлы" if t=="ru" else "Файлдар"))],
-        [KeyboardButton(notify_label)]
+        [KeyboardButton(about), KeyboardButton(docs)],
+        [KeyboardButton(where), KeyboardButton(files)],
+        [KeyboardButton(notify_label), KeyboardButton(docs6_label)]
     ]
     return ReplyKeyboardMarkup(kb, resize_keyboard=True, one_time_keyboard=False)
 
@@ -178,6 +215,14 @@ def file_flow_kb(lang: str, index: int):
     cancel = get_text(t, "cancel") or ("Отмена" if lang == "ru" else "Болдырмау")
     return InlineKeyboardMarkup([[InlineKeyboardButton(ok, callback_data=f"file_confirm|{t}|{index}"),
                                   InlineKeyboardButton(cancel, callback_data=f"file_cancel|{t}|{index}")]])
+
+# intro confirmation keyboard (for docs6 / 06_documents)
+def intro_flow_kb(lang: str):
+    t = "ru" if lang == "ru" else "kz"
+    ok = get_text(t, "confirm_button") or ("Ознакомился" if t=="ru" else "Таныстымын")
+    cancel = get_text(t, "cancel") or ("Отмена" if t=="ru" else "Болдырмау")
+    return InlineKeyboardMarkup([[InlineKeyboardButton(ok, callback_data=f"intro_confirm|{t}"),
+                                  InlineKeyboardButton(cancel, callback_data=f"intro_cancel|{t}")]])
 
 # === DB helpers for file flow ===
 def set_file_progress(chat_id: int, index: int, lang: str):
@@ -214,6 +259,7 @@ def start(update: Update, context: CallbackContext):
     chat_id = update.effective_chat.id
     cursor.execute("INSERT OR IGNORE INTO users(chat_id, lang, confirmed_docs) VALUES(?,?,0)", (chat_id, "ru"))
     conn.commit()
+    # build greeting: try to use greeting_both; if absent, fallback to ru+ kz greeting keys
     greeting_both = get_text("ru", "greeting_both")
     if not greeting_both:
         greeting_both = f"{get_text('ru','greeting') or 'Здравствуйте! Я помогу вам со сбором и ознакомлением документов.'}\n\n" \
@@ -300,9 +346,26 @@ def callback_handler(update: Update, context: CallbackContext):
         ts = datetime.utcnow().isoformat()
         cursor.execute("UPDATE users SET confirmed_docs=1, timestamp_confirm=? WHERE chat_id=?", (ts, chat_id))
         conn.commit()
-        # Receipt creation and sending removed per request — only store confirmation in DB
         context.bot.send_message(chat_id=chat_id, text=get_text(lang, "confirmed") or "Спасибо — отметка сохранена.")
         context.bot.send_message(chat_id=chat_id, text=get_text(lang, "main_menu") or "", reply_markup=main_reply_kb(lang, chat_id))
+        return
+
+    if action == "intro_confirm":
+        # mark intro as confirmed
+        cursor.execute("SELECT intro_confirmed FROM users WHERE chat_id=?", (chat_id,))
+        row = cursor.fetchone()
+        if row and row[0] == 1:
+            context.bot.send_message(chat_id=chat_id, text=get_text(lang, "already_confirmed") or ("Вы уже подтвердили ознакомление." if lang=="ru" else "Сіз бұрыннан танысқаныңызды растадыңыз."), reply_markup=main_reply_kb(lang, chat_id))
+            return
+        ts = datetime.utcnow().isoformat()
+        cursor.execute("UPDATE users SET intro_confirmed=1, timestamp_intro=? WHERE chat_id=?", (ts, chat_id))
+        conn.commit()
+        msg = get_text(lang, "intro_confirmed") or ("Спасибо — вводный инструктаж зафиксирован." if lang=="ru" else "Рақмет — кіріспе нұсқаулық тіркелді.")
+        context.bot.send_message(chat_id=chat_id, text=msg, reply_markup=main_reply_kb(lang, chat_id))
+        return
+
+    if action == "intro_cancel":
+        context.bot.send_message(chat_id=chat_id, text=get_text(lang, "file_flow_cancelled") or ( "Отмена" if lang=="ru" else "Болдырмау"), reply_markup=main_reply_kb(lang, chat_id))
         return
 
     context.bot.send_message(chat_id=chat_id, text="OK")
@@ -449,8 +512,33 @@ def text_handler(update: Update, context: CallbackContext):
         context.bot.send_message(chat_id=chat_id, text=get_text(lang, "main_menu") or "", reply_markup=main_reply_kb(lang, chat_id))
         return
 
+    # === Докс 6 (отдельная кнопка для вводного курса) ===
+    docs6_label = get_text(lang, "docs6_title") or ("Докс 6" if lang=="ru" else "Докс 6")
+    if text == docs6_label:
+        # brief description (from locales)
+        brief = get_text(lang, "intro_brief") or ""
+        if brief:
+            context.bot.send_message(chat_id=chat_id, text=brief, reply_markup=ReplyKeyboardRemove())
+
+        # find and send 06_documents file
+        doc_path = find_intro_doc(lang)
+        if doc_path:
+            try:
+                with open(doc_path, "rb") as df:
+                    context.bot.send_document(chat_id=chat_id, document=df, filename=doc_path.name)
+            except Exception:
+                logger.exception("Failed to send docs6 file %s", doc_path)
+                context.bot.send_message(chat_id=chat_id, text=get_text(lang, "file_send_error") or ("Не удалось отправить файл." if lang=="ru" else "Файлды жіберу мүмкін болмады."))
+        else:
+            context.bot.send_message(chat_id=chat_id, text=get_text(lang, "intro_doc_missing") or "")
+
+        # confirmation keyboard
+        context.bot.send_message(chat_id=chat_id, text=get_text(lang, "confirm_prompt_intro") or "", reply_markup=intro_flow_kb(lang))
+        return
+
     # === Ознакомление с файлами ===
     if text == get_text(lang, "files_title"):
+        # NOTE: files flow no longer includes intro logic — intro is separate via docs6 button
         files = get_sorted_files_for_lang(lang)
         if not files:
             context.bot.send_message(
@@ -505,8 +593,6 @@ def main():
         "connect_timeout": 20,
         "read_timeout": 120,
         "con_pool_size": 8
-        # Если нужен proxy, раскомментируйте и укажите proxy_url
-        # "proxy_url": "socks5://127.0.0.1:1080",
     }
 
     try:
